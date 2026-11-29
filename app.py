@@ -4692,6 +4692,9 @@ def run_backtest(bars, strategy="technical", min_signals=3, capital=1000.0, max_
     spy = bars.get("SPY") or []
     dates = [b["d"] for b in spy]
     idx = {s: {b["d"]: i for i, b in enumerate(v)} for s, v in bars.items()}
+    # Price lists built once; every indicator only looks at the last 60 values, so each day uses a short window (same results, far faster on long histories).
+    _cl = {s: [b["c"] for b in v] for s, v in bars.items()}
+    _vl = {s: [b["v"] for b in v] for s, v in bars.items()}
     cash, held, pending_buy, pending_sell = float(capital), {}, [], set()
     equity, trades, exposure = [], [], []
     slip = slippage_pct / 100.0
@@ -4774,7 +4777,7 @@ def run_backtest(bars, strategy="technical", min_signals=3, capital=1000.0, max_
                 halted_until = di + breaker_pause_days   # manual-reset stand-in: pause new buys
                 peak = eq
         # 4. signals at the close -> orders for tomorrow
-        spy_closes = [b["c"] for b in spy[:di + 1]]
+        spy_closes = _cl["SPY"][max(0, di - 59):di + 1]
         sma_spy = _bt_sma(spy_closes, 20)
         if use_regime:
             bull = sma_spy is not None and spy_closes[-1] > sma_spy * (1 - regime_buffer_pct / 100.0)
@@ -4784,7 +4787,7 @@ def run_backtest(bars, strategy="technical", min_signals=3, capital=1000.0, max_
             j = idx.get(sym, {}).get(d)
             if j is None:
                 continue
-            closes = [b["c"] for b in bars[sym][:j + 1]]
+            closes = _cl[sym][max(0, j - 59):j + 1]
             held_days = di - pos["i"]
             if strategy == "mean_reversion":
                 r = _bt_rsi(closes)
@@ -4814,8 +4817,8 @@ def run_backtest(bars, strategy="technical", min_signals=3, capital=1000.0, max_
             j = idx[sym].get(d)
             if j is None or j < 50:
                 continue
-            closes = [b["c"] for b in v[:j + 1]]
-            vols = [b["v"] for b in v[:j + 1]]
+            closes = _cl[sym][max(0, j - 59):j + 1]
+            vols = _vl[sym][max(0, j - 59):j + 1]
             price = closes[-1]
             if price < 5 or price > max_price:
                 continue
@@ -5295,6 +5298,95 @@ def backtest_regimes_route():
                                   "IDLE means the strategy held nothing on at least all but 10 days of that regime, so there is nothing to judge.",
                                   "Technical rules only; sentiment and AI cannot be replayed on past data. Orders fill at the next day's open with 0.05% slippage per side.",
                                   "Profit factor here is total gain on winning days divided by total loss on losing days, so it can differ from the trade-based figure elsewhere."]})
+    except Exception as e:
+        return _safe_err(e)
+
+
+_bt_cache_long = {"ts": 0, "bars": None, "years": 0}
+
+def _bt_fetch_long(sym, start):
+    """Like _bt_fetch_one but follows Alpaca's page tokens, so histories longer than 1000 days come back whole."""
+    out, token = [], None
+    try:
+        for _ in range(8):
+            params = {"timeframe": "1Day", "start": start, "limit": 10000, "feed": "iex", "adjustment": "split"}
+            if token:
+                params["page_token"] = token
+            r = requests.get(f"{ALPACA_DATA_URL}/stocks/{sym}/bars", headers=alpaca_hdrs(), timeout=25, params=params)
+            if not r.ok:
+                return sym, (out or None)
+            j = r.json()
+            out += [{"d": b["t"][:10], "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"], "v": b["v"]} for b in j.get("bars", [])]
+            token = j.get("next_page_token")
+            if not token:
+                break
+    except Exception as e:
+        logger.warning(f"long backtest bars {sym}: {e}")
+        return sym, (out or None)
+    return sym, out
+
+def _bt_load_bars_long(years=5):
+    """Same stocks as _bt_load_bars, but several years of history (own one-hour cache, same one-download-at-a-time lock)."""
+    c = _bt_cache_long
+    if c["bars"] and c["years"] == years and time.time() - c["ts"] < 3600:
+        return c["bars"]
+    with _bt_lock:
+        if c["bars"] and c["years"] == years and time.time() - c["ts"] < 3600:
+            return c["bars"]
+        start = (datetime.utcnow() - timedelta(days=int(365 * years) + 10)).strftime("%Y-%m-%dT00:00:00Z")
+        syms = sorted(set(MARKET_SCAN_LIST + ["SPY"]))
+        out = {}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for sym, bars in ex.map(lambda x: _bt_fetch_long(x, start), syms):
+                if bars:
+                    out[sym] = bars
+        if out.get("SPY"):
+            c["ts"], c["bars"], c["years"] = time.time(), out, years
+        return out
+
+
+@app.route("/api/backtest/falldips")
+@require_api_key
+def backtest_falldips_route():
+    """Read-only: does buying oversold dips while the S&P is falling hold up over ~5 years (includes the 2022 bear market),
+    in both halves and year by year? ?v=0..2, one per request. Research only: sends no orders, changes no settings."""
+    try:
+        variants = [
+            ("A: buy sharp dips (RSI under 30) even while the S&P is falling, 4% stop", dict(strategy="mean_reversion", use_regime=False)),
+            ("B: same dips, wider 7% stop", dict(strategy="mean_reversion", use_regime=False, stop_pct=7.0)),
+            ("C: same dips, 4% stop + 5% circuit breaker (pauses buying 10 days after a 5% account drop)", dict(strategy="mean_reversion", use_regime=False, breaker_pct=5.0)),
+        ]
+        i = int(request.args.get("v", 0))
+        if not 0 <= i < len(variants):
+            return jsonify({"error": "bad variant"}), 400
+        bars = _bt_load_bars_long(5)
+        if not bars.get("SPY") or len(bars["SPY"]) < 400:
+            return jsonify({"error": "Not enough price history returned"}), 502
+        name, kw = variants[i]
+        res = run_backtest(bars, **kw)
+        spy_bars, eq = bars["SPY"], res["equity"][55:]
+        labels = regime_labels(spy_bars)
+        full = regime_split(eq, spy_bars, labels)
+        k = len(eq) // 2
+        halves = {"first": regime_split(eq[:k + 1], spy_bars, labels), "second": regime_split(eq[k:], spy_bars, labels)}
+        years = {}
+        for y in sorted(set(d[:4] for d, _ in eq)):
+            part = [(d, e) for d, e in eq if d[:4] == y]
+            if len(part) > 1:
+                years[y] = regime_split(part, spy_bars, labels)
+        f = full["down"]
+        h1, h2 = halves["first"]["down"], halves["second"]["down"]
+        ok = (f["active_days"] >= 10 and f["ret_pct"] > 0 and (f["profit_factor"] is None or f["profit_factor"] >= 1.3)
+              and h1["ret_pct"] > 0 and h2["ret_pct"] > 0)
+        counts = {k2: sum(1 for b in spy_bars if labels.get(b["d"]) == k2) for k2 in ("up", "down", "chop")}
+        return jsonify({"name": name, "falling_verdict": "PASS" if ok else "FAIL", "full": full, "halves": halves,
+                        "split_date": eq[k][0], "by_year": {y: {"down": v["down"], "up": v["up"], "chop": v["chop"]} for y, v in years.items()},
+                        "market_days": counts, "first_day": spy_bars[0]["d"], "last_day": spy_bars[-1]["d"],
+                        "pass_line": {"falling_market_net_return": "above 0", "profit_factor": 1.3, "both_halves": "positive", "min_active_days": 10},
+                        "notes": ["PASS needs a net gain in falling markets over the whole history AND in each half, with a profit factor of 1.3 or better. Beating the S&P is NOT required here, since the S&P usually rebounded after these dips.",
+                                  "Falling = the S&P closed more than 1% under its 20-day average the day before. Each day's result is credited to that previous-close regime.",
+                                  "Uses today's scan-list stocks for the whole history, which flatters results a little (stocks that failed are not in the list). Technical rules only; orders fill at the next open with 0.05% slippage per side.",
+                                  "The early part of this history is the 2022 bear market, the toughest test available."]})
     except Exception as e:
         return _safe_err(e)
 

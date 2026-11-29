@@ -5205,10 +5205,11 @@ def regime_labels(spy_bars, band_pct=1.0):
     return out
 
 
-def regime_split(equity, spy_bars, labels, min_active=10):
+def regime_split(equity, spy_bars, labels, min_active=10, beat_spy=True):
     """Pure. equity: [(date, value)]. Each day's % change is credited to the regime the S&P was in at the PREVIOUS close
     (the regime the strategy could actually see when it decided). Returns per-regime days, active days, summed daily %,
-    the S&P's summed daily % on the same days, a gain-days / loss-days profit factor and a PASS / FAIL / IDLE verdict."""
+    the S&P's summed daily % on the same days, a gain-days / loss-days profit factor and a PASS / FAIL / IDLE verdict.
+    beat_spy=False drops the 'must beat the S&P on those days' condition (used where the S&P usually rebounds after the signal)."""
     spyc = {b["d"]: b["c"] for b in spy_bars}
     out = {k: {"days": 0, "active_days": 0, "ret_pct": 0.0, "spy_pct": 0.0, "_g": 0.0, "_l": 0.0} for k in ("up", "down", "chop")}
     for i in range(1, len(equity)):
@@ -5237,7 +5238,7 @@ def regime_split(equity, spy_bars, labels, min_active=10):
             o["verdict"] = "IDLE"
         else:
             pf_ok = o["profit_factor"] is None or o["profit_factor"] >= 1.3
-            o["verdict"] = "PASS" if (o["ret_pct"] > 0 and pf_ok and o["ret_pct"] > o["spy_pct"]) else "FAIL"
+            o["verdict"] = "PASS" if (o["ret_pct"] > 0 and pf_ok and (not beat_spy or o["ret_pct"] > o["spy_pct"])) else "FAIL"
         o["ret_pct"] = round(o["ret_pct"], 2)
         o["spy_pct"] = round(o["spy_pct"], 2)
         del o["_g"], o["_l"]
@@ -5366,14 +5367,14 @@ def backtest_falldips_route():
         res = run_backtest(bars, **kw)
         spy_bars, eq = bars["SPY"], res["equity"][55:]
         labels = regime_labels(spy_bars)
-        full = regime_split(eq, spy_bars, labels)
+        full = regime_split(eq, spy_bars, labels, beat_spy=False)
         k = len(eq) // 2
-        halves = {"first": regime_split(eq[:k + 1], spy_bars, labels), "second": regime_split(eq[k:], spy_bars, labels)}
+        halves = {"first": regime_split(eq[:k + 1], spy_bars, labels, beat_spy=False), "second": regime_split(eq[k:], spy_bars, labels, beat_spy=False)}
         years = {}
         for y in sorted(set(d[:4] for d, _ in eq)):
             part = [(d, e) for d, e in eq if d[:4] == y]
             if len(part) > 1:
-                years[y] = regime_split(part, spy_bars, labels)
+                years[y] = regime_split(part, spy_bars, labels, beat_spy=False)
         f = full["down"]
         h1, h2 = halves["first"]["down"], halves["second"]["down"]
         ok = (f["active_days"] >= 10 and f["ret_pct"] > 0 and (f["profit_factor"] is None or f["profit_factor"] >= 1.3)

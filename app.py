@@ -5187,6 +5187,118 @@ def backtest_ha_route():
         return _safe_err(e)
 
 
+def regime_labels(spy_bars, band_pct=1.0):
+    """Pure. Labels each date by where the S&P closed against its own 20-day average:
+    'up' (more than band_pct above), 'down' (more than band_pct below), 'chop' (within the band).
+    The first 19 days have no average and get no label."""
+    closes = [b["c"] for b in spy_bars]
+    out = {}
+    for i, b in enumerate(spy_bars):
+        sm = _bt_sma(closes[:i + 1], 20)
+        if sm is None or sm <= 0:
+            continue
+        gap = (closes[i] / sm - 1.0) * 100.0
+        out[b["d"]] = "up" if gap > band_pct else ("down" if gap < -band_pct else "chop")
+    return out
+
+
+def regime_split(equity, spy_bars, labels, min_active=10):
+    """Pure. equity: [(date, value)]. Each day's % change is credited to the regime the S&P was in at the PREVIOUS close
+    (the regime the strategy could actually see when it decided). Returns per-regime days, active days, summed daily %,
+    the S&P's summed daily % on the same days, a gain-days / loss-days profit factor and a PASS / FAIL / IDLE verdict."""
+    spyc = {b["d"]: b["c"] for b in spy_bars}
+    out = {k: {"days": 0, "active_days": 0, "ret_pct": 0.0, "spy_pct": 0.0, "_g": 0.0, "_l": 0.0} for k in ("up", "down", "chop")}
+    for i in range(1, len(equity)):
+        d0, e0 = equity[i - 1]
+        d1, e1 = equity[i]
+        lab = labels.get(d0)
+        if lab is None or e0 <= 0:
+            continue
+        r = (e1 - e0) / e0 * 100.0
+        sp = 0.0
+        if d0 in spyc and d1 in spyc and spyc[d0] > 0:
+            sp = (spyc[d1] / spyc[d0] - 1.0) * 100.0
+        o = out[lab]
+        o["days"] += 1
+        o["ret_pct"] += r
+        o["spy_pct"] += sp
+        if abs(r) > 1e-9:
+            o["active_days"] += 1
+            if r > 0:
+                o["_g"] += r
+            else:
+                o["_l"] += -r
+    for o in out.values():
+        o["profit_factor"] = round(o["_g"] / o["_l"], 2) if o["_l"] > 0 else None
+        if o["active_days"] < min_active:
+            o["verdict"] = "IDLE"
+        else:
+            pf_ok = o["profit_factor"] is None or o["profit_factor"] >= 1.3
+            o["verdict"] = "PASS" if (o["ret_pct"] > 0 and pf_ok and o["ret_pct"] > o["spy_pct"]) else "FAIL"
+        o["ret_pct"] = round(o["ret_pct"], 2)
+        o["spy_pct"] = round(o["spy_pct"], 2)
+        del o["_g"], o["_l"]
+    return out
+
+
+@app.route("/api/backtest/regimes")
+@require_api_key
+def backtest_regimes_route():
+    """Read-only: how does each strategy do in rising, falling and choppy markets? ?v=0..5, one per request.
+    Research only: sends no orders and changes no settings."""
+    try:
+        v = request.args.get("v")
+        names = [
+            "Trend rules (3 of 3 signals), market filter ON (today's rules)",
+            "Trend rules (3 of 3 signals), market filter OFF (also buys in down-trends)",
+            "Buy-the-dip, only while the S&P is above its 20-day average",
+            "Buy-the-dip, market filter OFF (buys through sell-offs)",
+            "Short selling while the S&P is under its 20-day average (paper research only)",
+            "Hold SH (inverse S&P ETF) while the S&P is under its 20-day average",
+        ]
+        i = int(v) if v is not None else 0
+        if not 0 <= i < len(names):
+            return jsonify({"error": "bad variant"}), 400
+        if i <= 4:
+            bars = _bt_load_bars(2)
+            if not bars.get("SPY") or len(bars["SPY"]) < 150:
+                return jsonify({"error": "Not enough price history returned"}), 502
+            kws = [dict(strategy="technical", min_signals=3),
+                   dict(strategy="technical", min_signals=3, use_regime=False),
+                   dict(strategy="mean_reversion"),
+                   dict(strategy="mean_reversion", use_regime=False),
+                   dict(strategy="technical", min_signals=2, shorts=True)]
+            res = run_backtest(bars, **kws[i])
+            spy_bars, eq = bars["SPY"], res["equity"][55:]
+        else:
+            c = _inv_cache.get(2)
+            if not c or time.time() - c["ts"] > 3600:
+                start = (datetime.utcnow() - timedelta(days=int(365 * 2) + 10)).strftime("%Y-%m-%dT00:00:00Z")
+                data = {}
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    for sym, b in zip(("SPY", "SH", "PSQ"), ex.map(lambda x: _inv_fetch(x, start), ("SPY", "SH", "PSQ"))):
+                        data[sym] = b
+                if len(data["SPY"]) < 150 or len(data["SH"]) < 150:
+                    return jsonify({"error": "Not enough price history returned"}), 502
+                c = _inv_cache[2] = {"ts": time.time(), "data": data}
+            data = c["data"]
+            common = set(b["d"] for b in data["SPY"]) & set(b["d"] for b in data["SH"])
+            spy_bars = [b for b in data["SPY"] if b["d"] in common]
+            sh = [b for b in data["SH"] if b["d"] in common]
+            eq = inverse_backtest(spy_bars, {"SH": sh}, 0.0)["equity"]
+        labels = regime_labels(spy_bars)
+        reg = regime_split(eq, spy_bars, labels)
+        counts = {k: sum(1 for d in [b["d"] for b in spy_bars] if labels.get(d) == k) for k in ("up", "down", "chop")}
+        return jsonify({"name": names[i], "regimes": reg, "market_days": counts,
+                        "pass_line": {"net_return": "above 0", "profit_factor": 1.3, "must_beat": "the S&P on the same days", "min_active_days": 10},
+                        "notes": ["Up = S&P more than 1% above its 20-day average, down = more than 1% below, chop = within 1% either way. Each day's result is credited to the regime at the previous close, the one the strategy could actually see.",
+                                  "IDLE means the strategy held nothing on at least all but 10 days of that regime, so there is nothing to judge.",
+                                  "Technical rules only; sentiment and AI cannot be replayed on past data. Orders fill at the next day's open with 0.05% slippage per side.",
+                                  "Profit factor here is total gain on winning days divided by total loss on losing days, so it can differ from the trade-based figure elsewhere."]})
+    except Exception as e:
+        return _safe_err(e)
+
+
 @app.route("/api/backtest/moves")
 @require_api_key
 def backtest_moves_route():

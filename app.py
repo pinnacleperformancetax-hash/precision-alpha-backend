@@ -5392,6 +5392,44 @@ def backtest_falldips_route():
         return _safe_err(e)
 
 
+def _bt_variant_report(bars, name, **kw):
+    """Pure-ish helper: runs one backtest variant and returns the whole-history numbers, the early 70% / late 30% split by TIME,
+    the return by year, how many stops were hit, and a PASS / FAIL verdict (profit factor 1.3+, drop under 8%, beats the S&P on the
+    same dollars, gain in both time parts)."""
+    res = run_backtest(bars, **kw)
+    sm = summarize_backtest(res)
+    full, ins, oos = sm["full"], sm.get("in_sample") or {}, sm.get("out_of_sample") or {}
+    def row(sc):
+        t = sc.get("trades", {}) or {}
+        return {"return_pct": sc.get("return_pct"), "spy_matched_pct": sc.get("spy_matched_pct"),
+                "max_drawdown_pct": sc.get("max_drawdown_pct"), "profit_factor": t.get("profit_factor"),
+                "trades": t.get("closed_trades", 0)}
+    f, a1, a2 = row(full), row(ins), row(oos)
+    tr = res["trades"]
+    stops_hit = [t for t in tr if t.get("why") == "stop"]
+    stop_losses = [(t["exit"] / t["entry"] - 1) * 100 for t in stops_hit if t["entry"]]
+    eq = res["equity"][60:]
+    years = {}
+    for y in sorted(set(d[:4] for d, _ in eq)):
+        part = [e for d, e in eq if d[:4] == y]
+        if len(part) > 1 and part[0] > 0:
+            years[y] = round((part[-1] / part[0] - 1) * 100, 2)
+    pf_ok = f["profit_factor"] is not None and f["profit_factor"] >= 1.3
+    dd_ok = f["max_drawdown_pct"] is not None and abs(f["max_drawdown_pct"]) < 8
+    beat_ok = (f["return_pct"] or 0) > (f["spy_matched_pct"] or 0)
+    halves_ok = (a1.get("return_pct") or 0) > 0 and (a2.get("return_pct") or 0) > 0
+    return {"name": name, "verdict": "PASS" if (pf_ok and dd_ok and beat_ok and halves_ok) else "FAIL",
+            "checks": {"profit_factor_1_3": pf_ok, "drop_under_8": dd_ok, "beats_sp_same_dollars": beat_ok, "both_time_parts_positive": halves_ok},
+            "full": f, "early_70pct": a1, "late_30pct": a2, "split_date": sm.get("split_date"), "by_year": years,
+            "stops_hit": len(stops_hit), "trades_total": len(tr),
+            "avg_stop_loss_pct": round(sum(stop_losses) / len(stop_losses), 2) if stop_losses else None}
+
+
+_BT_LONG_NOTES = ["PASS needs: profit factor 1.3+, worst drop under 8%, beating the S&P on the same dollars, and a gain in both the early 70% and the late 30% of the history (split by time).",
+                  "Daily bars: a stop that a stock gaps through fills at the open price, as in real trading, so a wider stop does not protect against gaps. Technical rules only; orders fill at the next open with 0.05% slippage per side.",
+                  "Uses today's scan-list stocks across the whole history, which flatters results a little, so weigh the late 30% most."]
+
+
 @app.route("/api/backtest/stops")
 @require_api_key
 def backtest_stops_route():
@@ -5406,38 +5444,34 @@ def backtest_stops_route():
         if not bars.get("SPY") or len(bars["SPY"]) < 400:
             return jsonify({"error": "Not enough price history returned"}), 502
         stop = stops[i]
-        res = run_backtest(bars, strategy="technical", min_signals=3, stop_pct=stop)
-        sm = summarize_backtest(res)
-        full, ins, oos = sm["full"], sm.get("in_sample") or {}, sm.get("out_of_sample") or {}
-        def row(sc):
-            t = sc.get("trades", {}) or {}
-            return {"return_pct": sc.get("return_pct"), "spy_matched_pct": sc.get("spy_matched_pct"),
-                    "max_drawdown_pct": sc.get("max_drawdown_pct"), "profit_factor": t.get("profit_factor"),
-                    "trades": t.get("closed_trades", 0)}
-        f, a1, a2 = row(full), row(ins), row(oos)
-        tr = res["trades"]
-        stops_hit = [t for t in tr if t.get("why") == "stop"]
-        stop_losses = [(t["exit"] / t["entry"] - 1) * 100 for t in stops_hit if t["entry"]]
-        eq = res["equity"][60:]
-        years = {}
-        for y in sorted(set(d[:4] for d, _ in eq)):
-            part = [e for d, e in eq if d[:4] == y]
-            if len(part) > 1 and part[0] > 0:
-                years[y] = round((part[-1] / part[0] - 1) * 100, 2)
-        pf_ok = f["profit_factor"] is not None and f["profit_factor"] >= 1.3
-        dd_ok = f["max_drawdown_pct"] is not None and abs(f["max_drawdown_pct"]) < 8
-        beat_ok = (f["return_pct"] or 0) > (f["spy_matched_pct"] or 0)
-        halves_ok = (a1.get("return_pct") or 0) > 0 and (a2.get("return_pct") or 0) > 0
-        return jsonify({"stop_pct": stop, "name": f"Trend rules, {stop:g}% stop-loss", "verdict": "PASS" if (pf_ok and dd_ok and beat_ok and halves_ok) else "FAIL",
-                        "checks": {"profit_factor_1_3": pf_ok, "drop_under_8": dd_ok, "beats_sp_same_dollars": beat_ok, "both_time_parts_positive": halves_ok},
-                        "full": f, "early_70pct": a1, "late_30pct": a2, "split_date": sm.get("split_date"), "by_year": years,
-                        "stops_hit": len(stops_hit), "trades_total": len(tr),
-                        "avg_stop_loss_pct": round(sum(stop_losses) / len(stop_losses), 2) if stop_losses else None,
-                        "first_day": bars["SPY"][0]["d"], "last_day": bars["SPY"][-1]["d"],
-                        "notes": ["Only the stop-loss changes; the buy rules (all 3 signals, market filter ON), the exits and the 10-day maximum hold are identical in every version.",
-                                  "PASS needs: profit factor 1.3+, worst drop under 8%, beating the S&P on the same dollars, and a gain in both the early 70% and the late 30% of the history (split by time).",
-                                  "Daily bars: a stop that a stock gaps through fills at the open price, as in real trading, so a wider stop does not protect against gaps. Technical rules only; orders fill at the next open with 0.05% slippage per side.",
-                                  "Uses today's scan-list stocks across the whole history, which flatters results a little."]})
+        out = _bt_variant_report(bars, f"Trend rules, {stop:g}% stop-loss", strategy="technical", min_signals=3, stop_pct=stop)
+        out.update({"stop_pct": stop, "first_day": bars["SPY"][0]["d"], "last_day": bars["SPY"][-1]["d"],
+                    "notes": ["Only the stop-loss changes; the buy rules (all 3 signals, market filter ON), the exits and the 10-day maximum hold are identical in every version."] + _BT_LONG_NOTES})
+        return jsonify(out)
+    except Exception as e:
+        return _safe_err(e)
+
+
+@app.route("/api/backtest/holds")
+@require_api_key
+def backtest_holds_route():
+    """Read-only: does making the trend-break exit wait a few days (the paper log's profit is in holds of over 3 days) help?
+    ?v=0..5 = minimum hold of 0 / 3 / 5 days, each with a 4% and a 6% stop. ~5 years, early 70% / late 30% split by TIME.
+    Research only: sends no orders, changes no settings."""
+    try:
+        i = int(request.args.get("v", 0))
+        combos = [(0, 4.0), (3, 4.0), (5, 4.0), (0, 6.0), (3, 6.0), (5, 6.0)]
+        if not 0 <= i < len(combos):
+            return jsonify({"error": "bad variant"}), 400
+        bars = _bt_load_bars_long(5)
+        if not bars.get("SPY") or len(bars["SPY"]) < 400:
+            return jsonify({"error": "Not enough price history returned"}), 502
+        hold, stop = combos[i]
+        label = "no minimum hold" if hold == 0 else f"trend-break exit only after {hold} days"
+        out = _bt_variant_report(bars, f"Trend rules, {label}, {stop:g}% stop-loss", strategy="technical", min_signals=3, stop_pct=stop, min_hold_days=hold)
+        out.update({"min_hold_days": hold, "stop_pct": stop, "first_day": bars["SPY"][0]["d"], "last_day": bars["SPY"][-1]["d"],
+                    "notes": ["Only the exit waiting period (and the stop) changes. The stop-loss still works on any day, and the 10-day maximum hold is the same in every version. The buy rules (all 3 signals, market filter ON) are identical."] + _BT_LONG_NOTES})
+        return jsonify(out)
     except Exception as e:
         return _safe_err(e)
 

@@ -5672,6 +5672,7 @@ def backtest_rotation_route():
                          "loses_less_than_half_of_buy_hold_in_each_big_selloff": c4}
         out["verdict"] = "PASS" if (c1 and c2 and c3 and c4) else "FAIL"
         out["years"] = years
+        out["price_days"] = len(etf); out["price_first"] = etf[0]["d"] if etf else None; out["years_asked"] = years
         out["buy_hold"] = {"symbol": sym, "return_pct": round(bh_ret, 2) if bh_ret is not None else None, "max_drawdown_pct": round(bh_dd, 2)}
         out["signal"] = res["signal"]
         out["symbol"], out["sma_n"], out["buffer_pct"] = sym, n, buf

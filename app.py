@@ -5609,11 +5609,23 @@ def backtest_edges_route():
         return _safe_err(e)
 
 
+_STRESS_WINDOWS = [("2018 Q4 sell-off", "2018-09-20", "2018-12-24"), ("2020 crash", "2020-02-19", "2020-04-07"),
+                   ("2022 bear market", "2022-01-03", "2022-10-12"), ("2025 spring drop", "2025-02-19", "2025-04-08")]
+
+def _window_return(series, d0, d1):
+    """Pure. series: [(date, value)] oldest->newest. Percent change from the first point on/after d0 to the last point on/before d1,
+    or None if the series does not cover the window."""
+    pts = [(d, v) for d, v in series if d0 <= d <= d1]
+    if len(pts) < 5 or not series or series[0][0] > d0 or series[-1][0] < d1:
+        return None
+    return (pts[-1][1] / pts[0][1] - 1.0) * 100.0 if pts[0][1] > 0 else None
+
+
 @app.route("/api/backtest/rotation")
 @require_api_key
 def backtest_rotation_route():
     """Read-only: variants of the ETF trend rule (hold the ETF while it is above its own long average, otherwise cash), ~5 years.
-    ?v=0..6. Starts the clock on the first day a signal exists. Judged against buying and holding the same ETF:
+    ?v=0..6; ?years=10 for the long version (default 5). Starts the clock on the first day a signal exists. Judged against buying and holding the same ETF:
     PASS = gain in both the early 70% and the late 30%, a maximum drop under 60% of buy-and-hold's, and at least 50% of buy-and-hold's return.
     Also reports what the rule says today. Research only: sends no orders, changes no settings."""
     try:
@@ -5623,7 +5635,8 @@ def backtest_rotation_route():
         if not 0 <= i < len(variants):
             return jsonify({"error": "bad variant"}), 400
         sym, n, buf = variants[i]
-        data = _rot_bars(5)
+        years = 10 if request.args.get("years") == "10" else 5
+        data = _rot_bars(years)
         etf = data.get(sym, [])
         if len(etf) < 400:
             return jsonify({"error": "Not enough price history returned"}), 502
@@ -5644,16 +5657,28 @@ def backtest_rotation_route():
         c1 = (a1.get("return_pct") or 0) > 0 and (a2.get("return_pct") or 0) > 0
         c2 = bh_dd > 0 and dd < 0.6 * bh_dd
         c3 = bh_ret is not None and bh_ret > 0 and (f.get("return_pct") or 0) >= 0.5 * bh_ret
+        # stress windows: how the rule did against buy-and-hold inside each famous sell-off the history covers
+        stress = []
+        cl_series = [(d, closes[d]) for d, _ in eq if d in closes]
+        for wname, d0, d1 in _STRESS_WINDOWS:
+            r_rule, r_bh = _window_return(eq, d0, d1), _window_return(cl_series, d0, d1)
+            if r_rule is not None and r_bh is not None:
+                stress.append({"name": wname, "from": d0, "to": d1, "rule_pct": round(r_rule, 2), "buy_hold_pct": round(r_bh, 2)})
+        big = [w for w in stress if w["buy_hold_pct"] <= -10.0]
+        c4 = all(w["rule_pct"] > w["buy_hold_pct"] / 2.0 for w in big) if big else True
+        out["stress_windows"] = stress
         out["generic_checks"], out["generic_verdict"] = out["checks"], out["verdict"]
-        out["checks"] = {"both_time_parts_positive": c1, "drop_under_60pct_of_buy_hold": c2, "return_at_least_half_of_buy_hold": c3}
-        out["verdict"] = "PASS" if (c1 and c2 and c3) else "FAIL"
+        out["checks"] = {"both_time_parts_positive": c1, "drop_under_60pct_of_buy_hold": c2, "return_at_least_half_of_buy_hold": c3,
+                         "loses_less_than_half_of_buy_hold_in_each_big_selloff": c4}
+        out["verdict"] = "PASS" if (c1 and c2 and c3 and c4) else "FAIL"
+        out["years"] = years
         out["buy_hold"] = {"symbol": sym, "return_pct": round(bh_ret, 2) if bh_ret is not None else None, "max_drawdown_pct": round(bh_dd, 2)}
         out["signal"] = res["signal"]
         out["symbol"], out["sma_n"], out["buffer_pct"] = sym, n, buf
         out["first_day"], out["last_day"] = eq[0][0], eq[-1][0]
         out["notes"] = ["The clock starts on the first day the average exists, so the numbers are not directly comparable with the previous ETF test (which sat in cash for the first 200 days).",
                         "The benchmark in the scorecard lines is the same ETF as the one held. The real yardstick here is buy-and-hold of that ETF over the same days, shown on its own line.",
-                        "PASS needs: a gain in both the early 70% and late 30% of the history (split by time), a maximum drop under 60% of buy-and-hold's, and at least half of buy-and-hold's return. This is a different bar from the stock tests because this idea is meant to avoid big drops, not to beat the market in every year.",
+                        "PASS needs: a gain in both the early 70% and late 30% of the history (split by time), a maximum drop under 60% of buy-and-hold's, at least half of buy-and-hold's return, and (where the history covers a sell-off of 10%+) losing less than half of what buy-and-hold lost inside each one. This is a different bar from the stock tests because this idea is meant to avoid big drops, not to beat the market in every year.",
                         "Only a handful of trades per version, so the profit factor means very little here. ETFs only, so there is no stock-list flattering. Signal at the close, fill at the next open with 0.05% slippage per side."]
         return jsonify(out)
     except Exception as e:

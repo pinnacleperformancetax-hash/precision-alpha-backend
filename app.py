@@ -5493,14 +5493,18 @@ def backtest_holds_route():
         return _safe_err(e)
 
 
-def rotation_backtest(spy, alt, sma_n=200, capital=1000.0, slip_pct=0.05):
+def rotation_backtest(spy, alt, sma_n=200, capital=1000.0, slip_pct=0.05, buffer_pct=0.0, trim=False):
     """Pure. Hold the S&P (SPY) while its close is above its own sma_n-day average, otherwise hold `alt` bars (e.g. a bond ETF) or cash
     when alt is None. Signal at the close, fill at the next open with slippage. Returns the same shape as run_backtest
-    (equity, trades, exposure, spy) so it can be scored the same way. ETFs only, so there is no stock-list survivorship."""
+    (equity, trades, exposure, spy) so it can be scored the same way. ETFs only, so there is no stock-list survivorship.
+    buffer_pct > 0 adds a band: switch ON only above the average by that much and OFF only below it by that much (fewer false switches).
+    trim=True starts the equity curve on the first day a signal exists (instead of sitting in cash for sma_n days).
+    Also returns 'signal': where the rule stands on the last bar."""
     altd = {b["d"]: b for b in (alt or [])}
     closes = [b["c"] for b in spy]
     slip = slip_pct / 100.0
     cash, pos, want, equity, trades, exposure = float(capital), None, None, [], [], []
+    on, gap = False, None
     for i, b in enumerate(spy):
         d = b["d"]
         cur = pos["sym"] if pos else None
@@ -5528,8 +5532,20 @@ def rotation_backtest(spy, alt, sma_n=200, capital=1000.0, slip_pct=0.05):
         exposure.append((d, gross))
         if i + 1 >= sma_n:
             sma = sum(closes[i - sma_n + 1:i + 1]) / sma_n
-            want = "SPY" if closes[i] > sma else ("ALT" if alt else None)
-    return {"equity": equity, "trades": trades, "exposure": exposure, "breaker_trips": 0, "spy": [(b["d"], b["c"]) for b in spy]}
+            gap = (closes[i] / sma - 1.0) * 100.0 if sma > 0 else None
+            if buffer_pct <= 0:
+                on = closes[i] > sma
+            elif not on and closes[i] > sma * (1 + buffer_pct / 100.0):
+                on = True
+            elif on and closes[i] < sma * (1 - buffer_pct / 100.0):
+                on = False
+            want = "SPY" if on else ("ALT" if alt else None)
+    out = {"equity": equity, "trades": trades, "exposure": exposure, "breaker_trips": 0, "spy": [(b["d"], b["c"]) for b in spy],
+           "signal": {"on": bool(on), "gap_pct": round(gap, 2) if gap is not None else None, "as_of": spy[-1]["d"] if spy else None, "sma_n": sma_n}}
+    if trim and len(equity) >= sma_n:
+        k = sma_n - 1
+        out["equity"], out["exposure"], out["spy"] = equity[k:], exposure[k:], out["spy"][k:]
+    return out
 
 
 _rot_cache = {}
@@ -5545,7 +5561,7 @@ def _rot_bars(years=5):
             return c["data"]
         start = (datetime.utcnow() - timedelta(days=int(365 * years) + 10)).strftime("%Y-%m-%dT00:00:00Z")
         data = {}
-        for sym in ("SPY", "IEF"):
+        for sym in ("SPY", "IEF", "QQQ"):
             data[sym] = _bt_fetch_long(sym, start)[1] or []
         if len(data["SPY"]) > 300:
             _rot_cache[years] = {"ts": time.time(), "data": data}
@@ -5588,6 +5604,57 @@ def backtest_edges_route():
         out.update({"first_day": first, "last_day": last,
                     "notes": ["Relative strength and breakout use today's scan-list stocks priced under $100 (the live account's cap), with a 4% stop and the same exits as the trend rules; this flatters results a little, so weigh the late 30% most. The ETF versions have no such flattering.",
                               "The ETF rotation signal needs 200 days to start, so its early part begins later than the stock tests."] + _BT_LONG_NOTES})
+        return jsonify(out)
+    except Exception as e:
+        return _safe_err(e)
+
+
+@app.route("/api/backtest/rotation")
+@require_api_key
+def backtest_rotation_route():
+    """Read-only: variants of the ETF trend rule (hold the ETF while it is above its own long average, otherwise cash), ~5 years.
+    ?v=0..6. Starts the clock on the first day a signal exists. Judged against buying and holding the same ETF:
+    PASS = gain in both the early 70% and the late 30%, a maximum drop under 60% of buy-and-hold's, and at least 50% of buy-and-hold's return.
+    Also reports what the rule says today. Research only: sends no orders, changes no settings."""
+    try:
+        i = int(request.args.get("v", 0))
+        variants = [("SPY", 200, 0.0), ("SPY", 150, 0.0), ("SPY", 100, 0.0), ("SPY", 200, 2.0),
+                    ("QQQ", 200, 0.0), ("QQQ", 150, 0.0), ("QQQ", 200, 2.0)]
+        if not 0 <= i < len(variants):
+            return jsonify({"error": "bad variant"}), 400
+        sym, n, buf = variants[i]
+        data = _rot_bars(5)
+        etf = data.get(sym, [])
+        if len(etf) < 400:
+            return jsonify({"error": "Not enough price history returned"}), 502
+        res = rotation_backtest(etf, None, sma_n=n, buffer_pct=buf, trim=True)
+        name = f"Hold {sym} while it is above its {n}-day average{' (with a ' + format(buf, 'g') + '% buffer)' if buf else ''}, otherwise cash"
+        out = _bt_report_from_res(res, name)
+        eq = res["equity"]
+        closes = {b["d"]: b["c"] for b in etf}
+        series = [closes[d] for d, _ in eq if d in closes]
+        peak, bh_dd = 0.0, 0.0
+        for c in series:
+            peak = max(peak, c)
+            if peak > 0:
+                bh_dd = max(bh_dd, (peak - c) / peak * 100.0)
+        bh_ret = (series[-1] / series[0] - 1.0) * 100.0 if len(series) > 1 and series[0] > 0 else None
+        f, a1, a2 = out["full"], out["early_70pct"], out["late_30pct"]
+        dd = abs(f.get("max_drawdown_pct") or 0)
+        c1 = (a1.get("return_pct") or 0) > 0 and (a2.get("return_pct") or 0) > 0
+        c2 = bh_dd > 0 and dd < 0.6 * bh_dd
+        c3 = bh_ret is not None and bh_ret > 0 and (f.get("return_pct") or 0) >= 0.5 * bh_ret
+        out["generic_checks"], out["generic_verdict"] = out["checks"], out["verdict"]
+        out["checks"] = {"both_time_parts_positive": c1, "drop_under_60pct_of_buy_hold": c2, "return_at_least_half_of_buy_hold": c3}
+        out["verdict"] = "PASS" if (c1 and c2 and c3) else "FAIL"
+        out["buy_hold"] = {"symbol": sym, "return_pct": round(bh_ret, 2) if bh_ret is not None else None, "max_drawdown_pct": round(bh_dd, 2)}
+        out["signal"] = res["signal"]
+        out["symbol"], out["sma_n"], out["buffer_pct"] = sym, n, buf
+        out["first_day"], out["last_day"] = eq[0][0], eq[-1][0]
+        out["notes"] = ["The clock starts on the first day the average exists, so the numbers are not directly comparable with the previous ETF test (which sat in cash for the first 200 days).",
+                        "The benchmark in the scorecard lines is the same ETF as the one held. The real yardstick here is buy-and-hold of that ETF over the same days, shown on its own line.",
+                        "PASS needs: a gain in both the early 70% and late 30% of the history (split by time), a maximum drop under 60% of buy-and-hold's, and at least half of buy-and-hold's return. This is a different bar from the stock tests because this idea is meant to avoid big drops, not to beat the market in every year.",
+                        "Only a handful of trades per version, so the profit factor means very little here. ETFs only, so there is no stock-list flattering. Signal at the close, fill at the next open with 0.05% slippage per side."]
         return jsonify(out)
     except Exception as e:
         return _safe_err(e)

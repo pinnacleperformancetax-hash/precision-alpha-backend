@@ -4827,6 +4827,19 @@ def run_backtest(bars, strategy="technical", min_signals=3, capital=1000.0, max_
                 sm50 = _bt_sma(closes, 50)
                 if r is not None and r < 30 and sm50 and price > sm50 * 0.9:
                     cands.append((r, sym))
+            elif strategy == "rel_strength":
+                # buy the strongest: above its 20- and 50-day averages and beating the S&P's 60-day gain by 5+ points
+                sm50, c_all, s_all = _bt_sma(closes, 50), _cl[sym], _cl["SPY"]
+                if sm20 and sm50 and price > sm20 and price > sm50 and j >= 60 and di >= 60 and c_all[j - 60] > 0 and s_all[di - 60] > 0:
+                    ex = (c_all[j] / c_all[j - 60] - 1.0) - (s_all[di] / s_all[di - 60] - 1.0)
+                    if ex > 0.05:
+                        cands.append((-ex, sym))
+            elif strategy == "breakout":
+                # buy a close above the highest close of the previous 252 days, on 1.2x average volume
+                c_all = _cl[sym]
+                av = _bt_sma(vols[:-1], 20)
+                if j >= 252 and av and vols[-1] > 1.2 * av and price > max(c_all[j - 252:j]):
+                    cands.append((-(vols[-1] / av), sym))
             else:
                 av = _bt_sma(vols[:-1], 20)
                 if shorts:
@@ -5396,7 +5409,11 @@ def _bt_variant_report(bars, name, **kw):
     """Pure-ish helper: runs one backtest variant and returns the whole-history numbers, the early 70% / late 30% split by TIME,
     the return by year, how many stops were hit, and a PASS / FAIL verdict (profit factor 1.3+, drop under 8%, beats the S&P on the
     same dollars, gain in both time parts)."""
-    res = run_backtest(bars, **kw)
+    return _bt_report_from_res(run_backtest(bars, **kw), name)
+
+
+def _bt_report_from_res(res, name):
+    """Scores a finished run (run_backtest or rotation_backtest output) the way _bt_variant_report describes."""
     sm = summarize_backtest(res)
     full, ins, oos = sm["full"], sm.get("in_sample") or {}, sm.get("out_of_sample") or {}
     def row(sc):
@@ -5471,6 +5488,106 @@ def backtest_holds_route():
         out = _bt_variant_report(bars, f"Trend rules, {label}, {stop:g}% stop-loss", strategy="technical", min_signals=3, stop_pct=stop, min_hold_days=hold)
         out.update({"min_hold_days": hold, "stop_pct": stop, "first_day": bars["SPY"][0]["d"], "last_day": bars["SPY"][-1]["d"],
                     "notes": ["Only the exit waiting period (and the stop) changes. The stop-loss still works on any day, and the 10-day maximum hold is the same in every version. The buy rules (all 3 signals, market filter ON) are identical."] + _BT_LONG_NOTES})
+        return jsonify(out)
+    except Exception as e:
+        return _safe_err(e)
+
+
+def rotation_backtest(spy, alt, sma_n=200, capital=1000.0, slip_pct=0.05):
+    """Pure. Hold the S&P (SPY) while its close is above its own sma_n-day average, otherwise hold `alt` bars (e.g. a bond ETF) or cash
+    when alt is None. Signal at the close, fill at the next open with slippage. Returns the same shape as run_backtest
+    (equity, trades, exposure, spy) so it can be scored the same way. ETFs only, so there is no stock-list survivorship."""
+    altd = {b["d"]: b for b in (alt or [])}
+    closes = [b["c"] for b in spy]
+    slip = slip_pct / 100.0
+    cash, pos, want, equity, trades, exposure = float(capital), None, None, [], [], []
+    for i, b in enumerate(spy):
+        d = b["d"]
+        cur = pos["sym"] if pos else None
+        if want != cur:
+            if pos:
+                bar = b if cur == "SPY" else altd.get(d)
+                if bar:
+                    px = bar["o"] * (1 - slip)
+                    cash += pos["qty"] * px
+                    trades.append({"symbol": cur, "qty": pos["qty"], "entry": pos["entry"], "exit": px, "entry_d": pos["d"], "exit_d": d, "why": "signal", "short": False})
+                    pos = None
+            if want and cash > 0:
+                bar = b if want == "SPY" else altd.get(d)
+                if bar:
+                    px = bar["o"] * (1 + slip)
+                    pos = {"sym": want, "qty": cash / px, "entry": px, "d": d}
+                    cash = 0.0
+        val, gross = cash, 0.0
+        if pos:
+            bar = b if pos["sym"] == "SPY" else altd.get(d)
+            mv = pos["qty"] * (bar["c"] if bar else pos["entry"])
+            val += mv
+            gross = mv
+        equity.append((d, val))
+        exposure.append((d, gross))
+        if i + 1 >= sma_n:
+            sma = sum(closes[i - sma_n + 1:i + 1]) / sma_n
+            want = "SPY" if closes[i] > sma else ("ALT" if alt else None)
+    return {"equity": equity, "trades": trades, "exposure": exposure, "breaker_trips": 0, "spy": [(b["d"], b["c"]) for b in spy]}
+
+
+_rot_cache = {}
+
+def _rot_bars(years=5):
+    """SPY and IEF daily bars for the rotation test (own one-hour cache, shared download lock)."""
+    c = _rot_cache.get(years)
+    if c and time.time() - c["ts"] < 3600:
+        return c["data"]
+    with _bt_lock:
+        c = _rot_cache.get(years)
+        if c and time.time() - c["ts"] < 3600:
+            return c["data"]
+        start = (datetime.utcnow() - timedelta(days=int(365 * years) + 10)).strftime("%Y-%m-%dT00:00:00Z")
+        data = {}
+        for sym in ("SPY", "IEF"):
+            data[sym] = _bt_fetch_long(sym, start)[1] or []
+        if len(data["SPY"]) > 300:
+            _rot_cache[years] = {"ts": time.time(), "data": data}
+        return data
+
+
+@app.route("/api/backtest/edges")
+@require_api_key
+def backtest_edges_route():
+    """Read-only: three different kinds of edge on ~5 years, early 70% / late 30% split by TIME, same PASS bar as the other long tests.
+    ?v=0 relative strength, 1 52-week breakout, 2 S&P above its 200-day average else bonds (IEF), 3 same but cash.
+    Research only: sends no orders, changes no settings."""
+    try:
+        i = int(request.args.get("v", 0))
+        if not 0 <= i <= 3:
+            return jsonify({"error": "bad variant"}), 400
+        if i <= 1:
+            bars = _bt_load_bars_long(5)
+            if not bars.get("SPY") or len(bars["SPY"]) < 400:
+                return jsonify({"error": "Not enough price history returned"}), 502
+            names = ["Relative strength: buy the strongest stocks (above their 20- and 50-day averages and beating the S&P's 60-day gain by 5+ points), market filter ON",
+                     "52-week breakout: buy a close above the previous 252-day high on 1.2x average volume, market filter ON"]
+            out = _bt_variant_report(bars, names[i], strategy=["rel_strength", "breakout"][i], stop_pct=4.0)
+            first, last = bars["SPY"][0]["d"], bars["SPY"][-1]["d"]
+        else:
+            data = _rot_bars(5)
+            if len(data.get("SPY", [])) < 400 or (i == 2 and len(data.get("IEF", [])) < 400):
+                return jsonify({"error": "Not enough price history returned"}), 502
+            spy = data["SPY"]
+            if i == 2:
+                common = set(b["d"] for b in spy) & set(b["d"] for b in data["IEF"])
+                spy = [b for b in spy if b["d"] in common]
+                alt = [b for b in data["IEF"] if b["d"] in common]
+                name = "ETF rotation: hold the S&P (SPY) while it is above its 200-day average, otherwise hold bonds (IEF)"
+            else:
+                alt, name = None, "ETF rotation: hold the S&P (SPY) while it is above its 200-day average, otherwise cash"
+            res = rotation_backtest(spy, alt)
+            out = _bt_report_from_res(res, name)
+            first, last = spy[0]["d"], spy[-1]["d"]
+        out.update({"first_day": first, "last_day": last,
+                    "notes": ["Relative strength and breakout use today's scan-list stocks priced under $100 (the live account's cap), with a 4% stop and the same exits as the trend rules; this flatters results a little, so weigh the late 30% most. The ETF versions have no such flattering.",
+                              "The ETF rotation signal needs 200 days to start, so its early part begins later than the stock tests."] + _BT_LONG_NOTES})
         return jsonify(out)
     except Exception as e:
         return _safe_err(e)

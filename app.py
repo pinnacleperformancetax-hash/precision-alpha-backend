@@ -5318,12 +5318,12 @@ def backtest_regimes_route():
 
 _bt_cache_long = {"ts": 0, "bars": None, "years": 0}
 
-def _bt_fetch_long(sym, start):
+def _bt_fetch_long(sym, start, feed="iex"):
     """Like _bt_fetch_one but follows Alpaca's page tokens, so histories longer than 1000 days come back whole."""
     out, token = [], None
     try:
         for _ in range(8):
-            params = {"timeframe": "1Day", "start": start, "limit": 10000, "feed": "iex", "adjustment": "split"}
+            params = {"timeframe": "1Day", "start": start, "limit": 10000, "feed": feed, "adjustment": "split"}
             if token:
                 params["page_token"] = token
             r = requests.get(f"{ALPACA_DATA_URL}/stocks/{sym}/bars", headers=alpaca_hdrs(), timeout=25, params=params)
@@ -5562,7 +5562,12 @@ def _rot_bars(years=5):
         start = (datetime.utcnow() - timedelta(days=int(365 * years) + 10)).strftime("%Y-%m-%dT00:00:00Z")
         data = {}
         for sym in ("SPY", "IEF", "QQQ"):
-            data[sym] = _bt_fetch_long(sym, start)[1] or []
+            bars = _bt_fetch_long(sym, start, "sip")[1] or []
+            if len(bars) < 300 or (years >= 8 and bars[0]["d"] > (datetime.utcnow() - timedelta(days=int(365 * years) - 120)).strftime("%Y-%m-%d")):
+                alt = _bt_fetch_long(sym, start, "iex")[1] or []
+                if len(alt) > len(bars):
+                    bars = alt
+            data[sym] = bars
         if len(data["SPY"]) > 300:
             _rot_cache[years] = {"ts": time.time(), "data": data}
         return data

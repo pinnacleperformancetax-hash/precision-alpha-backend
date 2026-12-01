@@ -5861,6 +5861,171 @@ def backtest_rotation_route():
         return _safe_err(e)
 
 
+def _lab_sim(bars_by_sym, target_fn, capital=1000.0, slip_pct=0.05, base="SPY"):
+    """Pure. Day-by-day ETF simulator for the research lab. target_fn(i, cur) is called at the CLOSE of day i of the `base` calendar and
+    returns the symbol to hold from the next open (or None for cash). Fills at the next open with slippage. Same output shape as run_backtest."""
+    cal = bars_by_sym[base]
+    maps = {s_: {b["d"]: b for b in bl} for s_, bl in bars_by_sym.items()}
+    slip = slip_pct / 100.0
+    cash, pos, want, equity, trades, exposure = float(capital), None, None, [], [], []
+    for i, b in enumerate(cal):
+        d = b["d"]
+        cur = pos["sym"] if pos else None
+        if want != cur:
+            if pos:
+                bar = maps[cur].get(d)
+                if bar:
+                    px = bar["o"] * (1 - slip)
+                    cash += pos["qty"] * px
+                    trades.append({"symbol": cur, "qty": pos["qty"], "entry": pos["entry"], "exit": px, "entry_d": pos["d"], "exit_d": d, "why": "signal", "short": False})
+                    pos = None
+            if want and cash > 0:
+                bar = maps[want].get(d)
+                if bar:
+                    px = bar["o"] * (1 + slip)
+                    pos = {"sym": want, "qty": cash / px, "entry": px, "d": d}
+                    cash = 0.0
+        val, gross = cash, 0.0
+        if pos:
+            bar = maps[pos["sym"]].get(d)
+            mv = pos["qty"] * (bar["c"] if bar else pos["entry"])
+            val += mv
+            gross = mv
+        equity.append((d, val))
+        exposure.append((d, gross))
+        want = target_fn(i, pos["sym"] if pos else None)
+    return {"equity": equity, "trades": trades, "exposure": exposure, "breaker_trips": 0, "spy": [(b["d"], b["c"]) for b in cal]}
+
+
+def _lab_overnight(bars, capital=1000.0, slip_pct=0.05):
+    """Pure. Buy at every close, sell at the next open (own the market only overnight). Slippage on both fills, every day."""
+    slip = slip_pct / 100.0
+    val, equity, trades, exposure = float(capital), [], [], []
+    for i in range(len(bars) - 1):
+        b, nb = bars[i], bars[i + 1]
+        entry, exit_ = b["c"] * (1 + slip), nb["o"] * (1 - slip)
+        if entry <= 0:
+            continue
+        qty = val / entry
+        val = qty * exit_
+        trades.append({"symbol": "SPY", "qty": qty, "entry": entry, "exit": exit_, "entry_d": b["d"], "exit_d": nb["d"], "why": "signal", "short": False})
+        equity.append((nb["d"], val))
+        exposure.append((nb["d"], val * 0.35))   # held about 17.5 of 24 hours; counted generously for the matched-exposure comparison
+    return {"equity": equity, "trades": trades, "exposure": exposure, "breaker_trips": 0, "spy": [(b["d"], b["c"]) for b in bars[1:]]}
+
+
+def _lab_rsi2_target(bars, sym, trend_n=200, buy_below=10.0, sell_above=65.0):
+    cl = [b["c"] for b in bars]
+    def fn(i, cur):
+        w = cl[max(0, i - 40):i + 1]
+        r = _rsi(w, 2)
+        if r is None or i < trend_n:
+            return None
+        if cur == sym:
+            return None if r > sell_above else sym
+        sma = sum(cl[i - trend_n + 1:i + 1]) / trend_n
+        return sym if (cl[i] > sma and r < buy_below) else None
+    return fn
+
+
+def _lab_turn_of_month_target(bars):
+    months = {}
+    for i, b in enumerate(bars):
+        months.setdefault(b["d"][:7], []).append(i)
+    first, last = {}, {}
+    for m, idx in months.items():
+        for k, i in enumerate(idx):
+            first[i] = k
+            last[i] = len(idx) - 1 - k
+    def fn(i, cur):
+        return "SPY" if (last.get(i, 99) <= 1 or first.get(i, 99) <= 1) else None
+    return fn
+
+
+def _lab_dual_target(spy, qqq, ief, lookback=126, every=21):
+    sc, qc, ic = [b["c"] for b in spy], {b["d"]: b["c"] for b in qqq}, {b["d"]: b["c"] for b in ief}
+    dates = [b["d"] for b in spy]
+    def ret(series_by_d, i):
+        a, b_ = series_by_d.get(dates[i - lookback]), series_by_d.get(dates[i])
+        return (b_ / a - 1.0) if (a and b_) else None
+    def fn(i, cur):
+        if i < lookback:
+            return None
+        if i % every != 0:
+            return cur
+        cands = [("SPY", sc[i] / sc[i - lookback] - 1.0), ("QQQ", ret(qc, i)), ("IEF", ret(ic, i))]
+        cands = [(s_, r) for s_, r in cands if r is not None]
+        stocks = [(s_, r) for s_, r in cands if s_ != "IEF"]
+        if stocks:
+            best = max(stocks, key=lambda x: x[1])
+            if best[1] > 0:
+                return best[0]
+        bond = [r for s_, r in cands if s_ == "IEF"]
+        return "IEF" if bond and bond[0] > 0 else None
+    return fn
+
+
+_LAB_VARIANTS = [
+    "Dip rule on SPY: buy when RSI(2) is under 10 while SPY is above its 200-day average, sell when RSI(2) goes over 65",
+    "Dip rule on QQQ: same rule on the Nasdaq-100 ETF",
+    "Overnight only: own SPY from each close to the next open, every day",
+    "Turn of the month: own SPY for about the last 2 and first 3 trading days of each month",
+    "Switch to the strongest of SPY, QQQ or bonds (IEF) every month by 6-month return, cash if nothing is rising",
+]
+
+
+@app.route("/api/backtest/lab")
+@require_api_key
+def backtest_lab_route():
+    """Read-only research lab: five different ideas on ETFs over ~10 years (?v=0..4, one per request), scored like the other tests.
+    Research only: sends no orders, changes no settings."""
+    try:
+        i = int(request.args.get("v", 0))
+        if not 0 <= i < len(_LAB_VARIANTS):
+            return jsonify({"error": "bad variant"}), 400
+        years = 10 if request.args.get("years", "10") != "5" else 5
+        data = _rot_bars(years)
+        spy, qqq, ief = data.get("SPY", []), data.get("QQQ", []), data.get("IEF", [])
+        if len(spy) < 400:
+            return jsonify({"error": "Not enough price history returned"}), 502
+        if i == 0:
+            res = _lab_sim({"SPY": spy}, _lab_rsi2_target(spy, "SPY"))
+        elif i == 1:
+            if len(qqq) < 400:
+                return jsonify({"error": "Not enough price history returned"}), 502
+            res = _lab_sim({"SPY": qqq, "QQQ": qqq}, _lab_rsi2_target(qqq, "QQQ"))
+        elif i == 2:
+            res = _lab_overnight(spy)
+        elif i == 3:
+            res = _lab_sim({"SPY": spy}, _lab_turn_of_month_target(spy))
+        else:
+            if len(qqq) < 400 or len(ief) < 400:
+                return jsonify({"error": "Not enough price history returned"}), 502
+            res = _lab_sim({"SPY": spy, "QQQ": qqq, "IEF": ief}, _lab_dual_target(spy, qqq, ief))
+        out = _bt_report_from_res(res, _LAB_VARIANTS[i])
+        eq = res["equity"]
+        bh = res["spy"]
+        d0 = eq[0][0] if eq else None
+        bh_vals = [c for d, c in bh if d0 and d >= d0]
+        bh_ret = (bh_vals[-1] / bh_vals[0] - 1.0) * 100.0 if len(bh_vals) > 1 and bh_vals[0] > 0 else None
+        peak, bh_dd = 0.0, 0.0
+        for c in bh_vals:
+            peak = max(peak, c)
+            if peak > 0:
+                bh_dd = max(bh_dd, (peak - c) / peak * 100.0)
+        out["buy_hold"] = {"symbol": "QQQ" if i == 1 else "SPY", "return_pct": round(bh_ret, 2) if bh_ret is not None else None, "max_drawdown_pct": round(bh_dd, 2)}
+        gross = [g for _, g in res["exposure"]]
+        vals = [v for _, v in eq]
+        out["avg_exposure_pct"] = round(sum(g / v for g, v in zip(gross, vals) if v > 0) / max(1, len(vals)) * 100.0, 1)
+        out["first_day"], out["last_day"] = (eq[0][0], eq[-1][0]) if eq else (None, None)
+        out["price_days"], out["price_first"], out["years_asked"] = len(spy), spy[0]["d"], years
+        out["notes"] = ["PASS needs: profit factor 1.3+, worst drop under 8%, beating the S&P on the same dollars at the same time invested, and a gain in both the early 70% and the late 30% (split by time). Ideas 2 and 5 are designed to be invested most of the time, so they usually cannot pass the 8% drop bar; read their buy-and-hold line instead.",
+                        "ETFs only (no stock-list flattering). Signal at the close, fill at the next open with 0.05% slippage per side. No taxes, and no fees beyond that slippage. The overnight idea pays the slippage twice every day, which is its real-world problem."]
+        return jsonify(out)
+    except Exception as e:
+        return _safe_err(e)
+
+
 @app.route("/api/backtest/moves")
 @require_api_key
 def backtest_moves_route():

@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from functools import wraps
-import os, requests, json, threading, time, logging, re
+import os, requests, json, threading, time, logging, re, uuid
 # `requests` lazily imports `netrc` the first time it makes a call. The Auto
 # Engine, Congress Engine, weekly-email and request threads all make their first
 # call at the same moment on boot and have been seen blocked on that import lock
@@ -2778,6 +2778,15 @@ def auto_scan():
             if conf < r['minConfidence'] or vol > r['maxVolatility'] or sync < r['minSyncScore']:
                 log_scan(f"⚫ {symbol} — blocked (C:{conf} V:{vol} S:{sync})"); continue
 
+            # Ideas feed (paper only): a buy signal that the engine will NOT take on its own
+            # (market gate closed, too few signals, or past the cutoff) is offered to the
+            # person as an idea they can approve. Never places an order here.
+            if side == 'buy':
+                try:
+                    idea_consider(symbol, price, ai, vol_data, sentiment, market_regime, no_buy_now)
+                except Exception as _ie:
+                    logger.warning(f"idea_consider {symbol}: {_ie}")
+
             # Confluence gate: only applies to NEW BUYS. A sell signal is
             # risk-REDUCING (closing exposure you already hold), so it isn't
             # held to the same bar as opening a new position — it still has
@@ -3337,6 +3346,167 @@ def kill_engine():
     save_state()
     log_scan("⛔ KILL SWITCH activated")
     return jsonify({"status": "killed"})
+
+
+# ───────────── Ideas feed (PAPER ONLY) ─────────────
+# The scanner already finds buy signals. Ones the engine will not take by itself are kept here
+# as ideas: the person taps Approve (one paper-money market order, then the normal stop-loss and
+# profit-taking rules manage it) or Decline. Nothing is ever bought without a tap. Every idea
+# remembers its price, so approved and declined ideas can be compared later.
+IDEA_DOLLARS = _trail_num("IDEA_DOLLARS", 100)      # about this much per approved idea (at least 1 share)
+IDEA_KEEP = 80
+
+def _ideas_list():
+    return engine_state.setdefault('ideas', [])
+
+def _et_now():
+    return datetime.now(pytz.timezone('America/New_York'))
+
+def idea_consider(symbol, price, ai, vol_data, sentiment, regime, no_buy_now):
+    """Record a buy signal the engine itself will not act on. Returns the idea, or None."""
+    required, out_of = confluence_threshold_for_regime(regime, symbol)
+    agreeing, total, detail = evaluate_confluence(symbol, price, ai, vol_data, sentiment)
+    if total == 0:
+        return None
+    if required is None:
+        why = "The market is weak: the S&P 500 is under its 20-day average, so the engine is not allowed to buy."
+    elif no_buy_now:
+        why = "It is past the engine's buy cutoff time."
+    elif agreeing < min(required, total):
+        why = "Only %d of %d signals agree; the engine needs %d." % (agreeing, total, min(required, total))
+    else:
+        return None   # the engine will take this one itself
+    now = _et_now()
+    today = now.strftime('%Y-%m-%d')
+    ideas = _ideas_list()
+    stop_pct = float(RULES.get('maxLossPct', 4))
+    rec = None
+    for i in ideas:
+        if i['symbol'] == symbol and i['status'] == 'pending' and i['date'] == today:
+            rec = i
+            break
+    if rec is None:
+        rec = {'id': uuid.uuid4().hex[:8], 'symbol': symbol, 'status': 'pending', 'date': today,
+               'created': now.strftime('%I:%M %p'), 'first_price': round(float(price), 2)}
+        ideas.insert(0, rec)
+    rec.update({'price': round(float(price), 2), 'updated': now.strftime('%I:%M %p'),
+                'why_not': why, 'signals': "%d of %d" % (agreeing, total),
+                'signal_detail': [[n, bool(ok)] for n, ok in detail],
+                'reason': str(ai.get('reason', ''))[:200], 'confidence': ai.get('confidence', 0),
+                'stop_pct': stop_pct, 'stop_price': round(float(price) * (1 - stop_pct / 100.0), 2),
+                'market': regime.get('label', '')})
+    del ideas[IDEA_KEEP:]
+    return rec
+
+def _idea_last_price(sym):
+    try:
+        r = requests.get(f"{ALPACA_DATA_URL}/stocks/{sym}/trades/latest", headers=alpaca_hdrs(), timeout=8)
+        if r.ok:
+            return float(r.json().get('trade', {}).get('p') or 0) or None
+    except Exception:
+        pass
+    return None
+
+@app.route("/api/ideas")
+@require_api_key
+def ideas_route():
+    """Pending ideas (today's), and recent decisions with how each has moved since."""
+    try:
+        today = _et_now().strftime('%Y-%m-%d')
+        ideas = _ideas_list()
+        for i in ideas:
+            if i['status'] == 'pending' and i['date'] != today:
+                i['status'] = 'expired'
+        shown = [i for i in ideas if i['status'] == 'pending'][:12] + [i for i in ideas if i['status'] != 'pending'][:20]
+        prices = {}
+        for sym in {i['symbol'] for i in shown}:
+            prices[sym] = _idea_last_price(sym)
+        out = []
+        for i in shown:
+            p = prices.get(i['symbol'])
+            base = i.get('approved_price') or i.get('price') or i.get('first_price')
+            row = dict(i)
+            row['now_price'] = p
+            row['move_pct'] = round((p - base) / base * 100.0, 2) if (p and base) else None
+            out.append(row)
+        def _avg(status):
+            v = [r['move_pct'] for r in out if r['status'] == status and r['move_pct'] is not None]
+            return (round(sum(v) / len(v), 2), len(v)) if v else (None, 0)
+        a, an = _avg('approved'); d, dn = _avg('declined')
+        return jsonify({"ideas": out, "approved_avg_move_pct": a, "approved_count": an,
+                        "declined_avg_move_pct": d, "declined_count": dn,
+                        "idea_dollars": IDEA_DOLLARS, "market_open": bool(is_market_hours()),
+                        "note": "Paper money only. Nothing is bought without your tap."})
+    except Exception as e:
+        logger.warning(f"ideas_route: {e}")
+        return jsonify({"error": "could not load ideas"}), 500
+
+def _idea_find(iid):
+    for i in _ideas_list():
+        if i.get('id') == iid:
+            return i
+    return None
+
+@app.route("/api/ideas/<iid>/decline", methods=["POST"])
+@require_api_key
+def idea_decline_route(iid):
+    i = _idea_find(iid)
+    if not i:
+        return jsonify({"error": "idea not found"}), 404
+    if i['status'] != 'pending':
+        return jsonify({"error": "already " + i['status']}), 409
+    i['status'] = 'declined'
+    i['decided'] = _et_now().strftime('%Y-%m-%d %I:%M %p')
+    i['declined_price'] = i.get('price')
+    return jsonify({"ok": True, "idea": i})
+
+@app.route("/api/ideas/<iid>/approve", methods=["POST"])
+@require_api_key
+def idea_approve_route(iid):
+    """One paper-money market order. Refused when the market is closed, the idea is stale,
+    today's loss limit is hit, or the money cap would be passed."""
+    i = _idea_find(iid)
+    if not i:
+        return jsonify({"error": "idea not found"}), 404
+    if i['status'] != 'pending':
+        return jsonify({"error": "already " + i['status']}), 409
+    if i['date'] != _et_now().strftime('%Y-%m-%d'):
+        i['status'] = 'expired'
+        return jsonify({"error": "This idea is from an earlier day. Ideas are only good for the day they appear."}), 409
+    if not is_market_hours():
+        return jsonify({"error": "The market is closed. Try again when it is open."}), 409
+    sym = i['symbol']
+    try:
+        if get_real_today_pl() <= -RULES['maxDailyLoss']:
+            return jsonify({"error": "Today's loss limit is already hit, so no new buys."}), 409
+    except Exception:
+        return jsonify({"error": "Could not check today's profit and loss, so nothing was bought."}), 502
+    price = _idea_last_price(sym)
+    if not price:
+        return jsonify({"error": "Could not get a current price."}), 502
+    if price > IDEA_DOLLARS * 3:
+        return jsonify({"error": "One share costs $%.2f, more than three times the $%d per idea." % (price, IDEA_DOLLARS)}), 409
+    qty = max(1, int(IDEA_DOLLARS // price))
+    blocked = capital_cap_blocks(price * qty)
+    if blocked:
+        return jsonify({"error": "Money cap: " + blocked}), 409
+    exposure = get_exposure(sym)
+    if exposure is None:
+        return jsonify({"error": "Could not verify the current position, so nothing was bought."}), 502
+    held, pending_buy, _ps = exposure
+    if held < 0:
+        return jsonify({"error": "A short position is open in this stock. Nothing was bought."}), 409
+    r = requests.post(f"{ALPACA_BASE_URL}/orders", headers=alpaca_hdrs(), timeout=10,
+                      json={"symbol": sym, "qty": str(qty), "side": "buy", "type": "market", "time_in_force": "day"})
+    if not r.ok:
+        return jsonify({"error": "The broker refused the order."}), 502
+    note_trade(sym, 'buy')
+    i['status'] = 'approved'
+    i['approved_price'] = round(price, 2)
+    i['qty'] = qty
+    i['decided'] = _et_now().strftime('%Y-%m-%d %I:%M %p')
+    log_scan(f"✅ {sym} — BUY {qty} at ${price:.2f} (YOU APPROVED this idea, paper money). Stop-loss and profit-taking now manage it.")
+    return jsonify({"ok": True, "idea": i, "qty": qty, "price": round(price, 2)})
 
 @app.route("/api/engine/status")
 def engine_status():

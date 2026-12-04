@@ -3371,7 +3371,7 @@ def idea_consider(symbol, price, ai, vol_data, sentiment, regime, no_buy_now):
     if required is None:
         why = "The market is weak: the S&P 500 is under its 20-day average, so the engine is not allowed to buy."
     elif no_buy_now:
-        why = "It is past the engine's buy cutoff time."
+        why = "It is past the paper engine's buy cutoff (%s ET)." % _cutoff_label(PAPER_NO_BUY_AFTER_MIN)
     elif agreeing < min(required, total):
         why = "Only %d of %d signals agree; the engine needs %d." % (agreeing, total, min(required, total))
     else:

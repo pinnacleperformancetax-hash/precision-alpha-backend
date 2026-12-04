@@ -3355,6 +3355,24 @@ def kill_engine():
 # remembers its price, so approved and declined ideas can be compared later.
 IDEA_DOLLARS = _trail_num("IDEA_DOLLARS", 100)      # about this much per approved idea (at least 1 share)
 IDEA_KEEP = 80
+IDEA_DECIDED_KEEP = 400
+
+def _ideas_trim(ideas):
+    """Keep the newest IDEA_KEEP undecided ideas, but never drop ones you approved or declined (up to IDEA_DECIDED_KEEP),
+    so the approved-vs-declined scoreboard keeps its history."""
+    seen_open, keep = 0, []
+    for i in ideas:
+        if i.get('status') in ('approved', 'declined'):
+            keep.append(i)
+        else:
+            seen_open += 1
+            if seen_open <= IDEA_KEEP:
+                keep.append(i)
+    decided = [i for i in keep if i.get('status') in ('approved', 'declined')]
+    if len(decided) > IDEA_DECIDED_KEEP:
+        drop = set(id(i) for i in decided[IDEA_DECIDED_KEEP:])
+        keep = [i for i in keep if id(i) not in drop]
+    ideas[:] = keep
 
 def _ideas_list():
     return engine_state.setdefault('ideas', [])
@@ -3395,7 +3413,7 @@ def idea_consider(symbol, price, ai, vol_data, sentiment, regime, no_buy_now):
                 'reason': str(ai.get('reason', ''))[:200], 'confidence': ai.get('confidence', 0),
                 'stop_pct': stop_pct, 'stop_price': round(float(price) * (1 - stop_pct / 100.0), 2),
                 'market': regime.get('label', '')})
-    del ideas[IDEA_KEEP:]
+    _ideas_trim(ideas)
     return rec
 
 def _idea_last_price(sym):
@@ -3418,19 +3436,21 @@ def ideas_route():
             if i['status'] == 'pending' and i['date'] != today:
                 i['status'] = 'expired'
         shown = [i for i in ideas if i['status'] == 'pending'][:12] + [i for i in ideas if i['status'] != 'pending'][:20]
+        decided = [i for i in ideas if i['status'] in ('approved', 'declined')]
         prices = {}
-        for sym in {i['symbol'] for i in shown}:
+        for sym in {i['symbol'] for i in shown + decided}:
             prices[sym] = _idea_last_price(sym)
-        out = []
-        for i in shown:
+        def _row(i):
             p = prices.get(i['symbol'])
             base = i.get('approved_price') or i.get('price') or i.get('first_price')
             row = dict(i)
             row['now_price'] = p
             row['move_pct'] = round((p - base) / base * 100.0, 2) if (p and base) else None
-            out.append(row)
+            return row
+        out = [_row(i) for i in shown]
+        allrows = [_row(i) for i in decided]
         def _avg(status):
-            v = [r['move_pct'] for r in out if r['status'] == status and r['move_pct'] is not None]
+            v = [r['move_pct'] for r in allrows if r['status'] == status and r['move_pct'] is not None]
             return (round(sum(v) / len(v), 2), len(v)) if v else (None, 0)
         a, an = _avg('approved'); d, dn = _avg('declined')
         return jsonify({"ideas": out, "approved_avg_move_pct": a, "approved_count": an,
@@ -6022,6 +6042,69 @@ def backtest_lab_route():
         out["notes"] = ["PASS needs: profit factor 1.3+, worst drop under 8%, beating the S&P on the same dollars at the same time invested, and a gain in both the early 70% and the late 30% (split by time). Ideas 2 and 5 are designed to be invested most of the time, so they usually cannot pass the 8% drop bar; read their buy-and-hold line instead.",
                         "ETFs only (no stock-list flattering). Signal at the close, fill at the next open with 0.05% slippage per side. No taxes, and no fees beyond that slippage. The overnight idea pays the slippage twice every day, which is its real-world problem."]
         return jsonify(out)
+    except Exception as e:
+        return _safe_err(e)
+
+
+def _gap_report(bars, trades, stop_pct=4.0, big_gap_pct=4.0):
+    """Pure. How much did overnight gaps cost? bars: {sym: [{'d','o','h','l','c'}...]}, trades: run_backtest trades.
+    Gap-through stop exits (filled at the open, worse than the stop price) are compared with a fill exactly at the stop."""
+    stops = [t for t in trades if t.get("why") == "stop" and not t.get("short")]
+    gap_cost, by_sym, gapped = 0.0, {}, 0
+    for t in stops:
+        stop_px = t["entry"] * (1 - stop_pct / 100.0)
+        if t["exit"] < stop_px * 0.999:
+            c = (stop_px - t["exit"]) * t["qty"]
+            gap_cost += c
+            gapped += 1
+            by_sym[t["symbol"]] = by_sym.get(t["symbol"], 0.0) + c
+    pnl = sum((t["exit"] - t["entry"]) * t["qty"] for t in trades if not t.get("short"))
+    losses = -sum(min(0.0, (t["exit"] - t["entry"]) * t["qty"]) for t in trades if not t.get("short"))
+    freq = []
+    for sym, bl in bars.items():
+        if sym in ("SPY", "QQQ", "IEF") or len(bl) < 60:
+            continue
+        n = sum(1 for k in range(1, len(bl)) if bl[k - 1]["c"] > 0 and (bl[k]["o"] / bl[k - 1]["c"] - 1.0) * 100.0 <= -big_gap_pct)
+        freq.append((sym, n, round(n / (len(bl) - 1) * 100.0, 2)))
+    freq.sort(key=lambda x: -x[1])
+    # holding-length buckets (trading days between entry and exit dates in the SPY calendar)
+    cal = {b["d"]: i for i, b in enumerate(bars.get("SPY") or [])}
+    buckets = {"next day (1 day)": [0, 0, 0.0], "2-3 days": [0, 0, 0.0], "4+ days": [0, 0, 0.0]}
+    for t in trades:
+        if t.get("short") or t["entry_d"] not in cal or t["exit_d"] not in cal:
+            continue
+        n = cal[t["exit_d"]] - cal[t["entry_d"]]
+        k = "next day (1 day)" if n <= 1 else ("2-3 days" if n <= 3 else "4+ days")
+        v = (t["exit"] - t["entry"]) * t["qty"]
+        buckets[k][0] += 1; buckets[k][1] += 1 if v > 0 else 0; buckets[k][2] += v
+    return {
+        "trades": len(trades), "net_pnl": round(pnl, 2), "total_losses": round(losses, 2),
+        "stop_exits": len(stops), "stops_gapped_through": gapped,
+        "gap_cost": round(gap_cost, 2),
+        "gap_cost_share_of_losses_pct": round(gap_cost / losses * 100.0, 1) if losses > 0 else None,
+        "pnl_if_stops_filled_at_stop": round(pnl + gap_cost, 2),
+        "gap_cost_by_stock": sorted([[k, round(v, 2)] for k, v in by_sym.items()], key=lambda x: -x[1])[:8],
+        "big_gap_days_by_stock": [[s_, n, pc] for s_, n, pc in freq[:8]],
+        "by_hold_length": [{"hold": k, "trades": v[0], "win_rate_pct": round(v[1] / v[0] * 100.0, 1) if v[0] else None, "pnl": round(v[2], 2)} for k, v in buckets.items()],
+    }
+
+
+@app.route("/api/backtest/gaps")
+@require_api_key
+def backtest_gaps_route():
+    """Read-only: what do overnight gaps cost the current rules? Research only: sends no orders and changes no settings."""
+    try:
+        bars = _bt_load_bars(2)
+        if not bars.get("SPY") or len(bars["SPY"]) < 150:
+            return jsonify({"error": "Not enough price history returned"}), 502
+        res = run_backtest(bars, strategy="technical", min_signals=3)
+        stop_pct = 4.0
+        rep = _gap_report(bars, res["trades"], stop_pct=stop_pct)
+        rep["days"] = len(bars["SPY"])
+        rep["notes"] = ["Technical rules only (trend, momentum, volume), orders fill at the next open with 0.05% slippage per side, stop-loss -4%.",
+                        "'Gapped through' means the stock opened below the stop price, so the sale happened at the open, worse than -4%. Gap cost is the extra loss compared with selling exactly at -4%.",
+                        "This measures the problem. It does not prove any fix works; a fix would need its own test."]
+        return jsonify(rep)
     except Exception as e:
         return _safe_err(e)
 

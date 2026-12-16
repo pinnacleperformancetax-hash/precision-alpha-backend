@@ -1747,6 +1747,46 @@ def _trail_num(name, default):
         return v if v > 0 else float(default)
     except Exception:
         return float(default)
+# Overnight-gap guard (paper engine and Ideas approvals). Stops cannot sell inside an overnight gap, so the only real limit on gap
+# losses is how much is held. Buys are refused when they would take one stock, or the whole account, over these dollar caps, and
+# stocks that often gap are not scaled into. Existing positions are never force-sold by this; it only limits NEW buys.
+GAP_GUARD_ON = os.environ.get("GAP_GUARD", "1").strip() != "0"
+GAP_CAP_STOCK = _trail_num("GAP_CAP_STOCK", 1000)
+GAP_CAP_TOTAL = _trail_num("GAP_CAP_TOTAL", 6000)
+GAP_PRONE = set(x.strip().upper() for x in (os.environ.get("GAP_PRONE", "ARM,SMCI,DXCM,NOW") or "").split(",") if x.strip())
+
+def gap_guard_check(symbol, add_dollars, held_qty, positions):
+    """Pure. Reason string if a buy of add_dollars must be refused, else None. positions: {symbol: market value of longs}, or None if unreadable."""
+    if not GAP_GUARD_ON:
+        return None
+    sym = str(symbol).upper()
+    if sym in GAP_PRONE and held_qty and held_qty > 0:
+        return f"{sym} often gaps down overnight, so the engine does not add to it"
+    if positions is None:
+        return "couldn't verify how much is held overnight"
+    cur = float(positions.get(sym, 0.0))
+    if cur + add_dollars > GAP_CAP_STOCK and cur > 0:
+        return f"${cur:,.0f} of {sym} is held and the overnight cap per stock is ${GAP_CAP_STOCK:,.0f}"
+    total = sum(positions.values())
+    if total + add_dollars > GAP_CAP_TOTAL:
+        return f"${total:,.0f} is held and the overnight cap for the whole account is ${GAP_CAP_TOTAL:,.0f}"
+    return None
+
+def gap_guard_blocks(symbol, add_dollars, held_qty=0):
+    if not GAP_GUARD_ON:
+        return None
+    positions = None
+    try:
+        r = requests.get(f"{ALPACA_BASE_URL}/positions", headers=alpaca_hdrs(), timeout=10)
+        if r.ok:
+            positions = {}
+            for p_ in r.json():
+                if float(p_.get('qty', 0)) > 0:
+                    positions[str(p_.get('symbol')).upper()] = abs(float(p_.get('market_value', 0)))
+    except Exception as e:
+        logger.warning(f"gap guard positions lookup: {e}")
+    return gap_guard_check(symbol, add_dollars, held_qty, positions)
+
 TRAIL_ENABLED = os.environ.get("TRAIL_STOP", "1").strip() != "0"
 TRAIL_ARM_PCT = _trail_num("TRAIL_ARM_PCT", 5)
 TRAIL_PCT = _trail_num("TRAIL_PCT", 3)
@@ -2901,6 +2941,10 @@ def auto_scan():
                     log_scan(f"⛔ {symbol} — trading-account cap: {blocked}")
                     log_customer(f"⛔ {symbol} — Skipped. Buying more would put more money at risk than your trading account holds.")
                     continue
+                gblocked = gap_guard_blocks(symbol, price, current_qty)
+                if gblocked:
+                    log_scan(f"🌙 {symbol} — overnight-gap guard: {gblocked}")
+                    continue
             sell_entry = get_avg_entry(symbol) if side == 'sell' else None  # must read BEFORE the sell closes the position
             or_ = requests.post(f"{ALPACA_BASE_URL}/orders", headers=alpaca_hdrs(),
                 json={"symbol": symbol, "qty": str(qty), "side": side, "type": "market", "time_in_force": "day"}, timeout=10)
@@ -3511,6 +3555,10 @@ def idea_approve_route(iid):
     if blocked:
         return jsonify({"error": "Money cap: " + blocked}), 409
     exposure = get_exposure(sym)
+    if exposure is not None:
+        gb = gap_guard_blocks(sym, price * qty, exposure[0] if exposure[0] > 0 else 0)
+        if gb:
+            return jsonify({"error": "Overnight-gap guard: " + gb}), 409
     if exposure is None:
         return jsonify({"error": "Could not verify the current position, so nothing was bought."}), 502
     held, pending_buy, _ps = exposure
@@ -6107,6 +6155,141 @@ def backtest_gaps_route():
         return jsonify(rep)
     except Exception as e:
         return _safe_err(e)
+
+
+# ---------------------------------------------------------------------------
+# tastytrade (futures broker) - READ-ONLY connection check, sandbox only.
+# Signs in with the saved refresh token, then reads the account list, balances
+# and positions. It never places, changes or cancels an order. Any base URL
+# other than the tastytrade sandbox is refused, so a wrong Render value can
+# not point this at the real account. Secrets live only in Render.
+# ---------------------------------------------------------------------------
+TASTY_BASE_URL = os.environ.get("TASTY_BASE_URL", "https://api.cert.tastyworks.com").strip().rstrip("/")
+TASTY_ACCOUNT = os.environ.get("TASTY_ACCOUNT", "").strip()
+TASTY_CLIENT_ID = os.environ.get("TASTY_CLIENT_ID", "").strip()
+TASTY_CLIENT_SECRET = os.environ.get("TASTY_CLIENT_SECRET", "").strip()
+TASTY_REFRESH_TOKEN = os.environ.get("TASTY_REFRESH_TOKEN", "").strip()
+_TASTY_UA = "precision-alpha/1.0"
+_TASTY_SANDBOX_HOSTS = ("api.cert.tastyworks.com",)
+_tasty_tok = {"token": None, "exp": 0.0}
+_tasty_lock = threading.Lock()
+
+
+def tasty_missing():
+    """Names of the Render settings that are still empty."""
+    need = [("TASTY_ACCOUNT", TASTY_ACCOUNT), ("TASTY_CLIENT_ID", TASTY_CLIENT_ID),
+            ("TASTY_CLIENT_SECRET", TASTY_CLIENT_SECRET), ("TASTY_REFRESH_TOKEN", TASTY_REFRESH_TOKEN)]
+    return [n for n, v in need if not v]
+
+
+def tasty_is_sandbox(base=None):
+    b = (base or TASTY_BASE_URL or "").lower()
+    if not b.startswith("https://"):
+        return False
+    host = b[len("https://"):].split("/")[0].split(":")[0]
+    return host in _TASTY_SANDBOX_HOSTS
+
+
+def _tasty_scrub(text):
+    """Remove any secret value from text before it is shown or logged."""
+    t = str(text or "")
+    for v in (TASTY_CLIENT_SECRET, TASTY_REFRESH_TOKEN, _tasty_tok.get("token")):
+        if v and len(str(v)) >= 6:
+            t = t.replace(str(v), "***")
+    return t[:200]
+
+
+def _tasty_access_token(force=False):
+    """A 15-minute access token, minted from the refresh token and reused until
+    about a minute before it expires."""
+    if not tasty_is_sandbox():
+        raise RuntimeError("blocked: TASTY_BASE_URL is not the tastytrade sandbox")
+    with _tasty_lock:
+        if not force and _tasty_tok["token"] and time.time() < _tasty_tok["exp"] - 60:
+            return _tasty_tok["token"]
+        r = requests.post(TASTY_BASE_URL + "/oauth/token", json={
+            "grant_type": "refresh_token", "refresh_token": TASTY_REFRESH_TOKEN,
+            "client_id": TASTY_CLIENT_ID, "client_secret": TASTY_CLIENT_SECRET,
+        }, headers={"User-Agent": _TASTY_UA, "Content-Type": "application/json", "Accept": "application/json"}, timeout=15)
+        if not r.ok:
+            raise RuntimeError("tastytrade sign-in failed (HTTP %s)" % r.status_code)
+        j = r.json() or {}
+        tok = j.get("access_token")
+        if not tok:
+            raise RuntimeError("tastytrade sign-in returned no access token")
+        try:
+            life = float(j.get("expires_in") or 900)
+        except (TypeError, ValueError):
+            life = 900.0
+        _tasty_tok["token"], _tasty_tok["exp"] = tok, time.time() + life
+        return tok
+
+
+def _tasty_get(path):
+    """GET only. Retries once with a fresh token if the old one was refused."""
+    if not tasty_is_sandbox():
+        raise RuntimeError("blocked: TASTY_BASE_URL is not the tastytrade sandbox")
+    for attempt in (0, 1):
+        tok = _tasty_access_token(force=bool(attempt))
+        r = requests.get(TASTY_BASE_URL + path, headers={"Authorization": "Bearer " + tok, "User-Agent": _TASTY_UA, "Accept": "application/json"}, timeout=15)
+        if r.status_code == 401 and attempt == 0:
+            continue
+        if not r.ok:
+            raise RuntimeError("tastytrade request %s failed (HTTP %s)" % (path.split("?")[0], r.status_code))
+        return r.json() or {}
+    raise RuntimeError("tastytrade request refused")
+
+
+_TASTY_BAL_KEYS = ("net-liquidating-value", "cash-balance", "equity-buying-power", "derivative-buying-power",
+                   "futures-margin-requirement", "available-trading-funds", "maintenance-requirement", "pending-cash")
+
+
+def tasty_snapshot():
+    """Account found? balances? open positions? Read-only."""
+    out = {}
+    accts = ((_tasty_get("/customers/me/accounts").get("data") or {}).get("items")) or []
+    nums = []
+    for it in accts:
+        acc = it.get("account") if isinstance(it.get("account"), dict) else it
+        n = (acc or {}).get("account-number")
+        if n:
+            nums.append(n)
+    out["account_found"] = TASTY_ACCOUNT in nums
+    if not out["account_found"]:
+        out["accounts_on_this_login"] = len(nums)
+        return out
+    bal = (_tasty_get("/accounts/%s/balances" % TASTY_ACCOUNT).get("data")) or {}
+    out["balances"] = {k: bal.get(k) for k in _TASTY_BAL_KEYS if k in bal}
+    out["balance_fields_available"] = len(bal)
+    pos = ((_tasty_get("/accounts/%s/positions" % TASTY_ACCOUNT).get("data") or {}).get("items")) or []
+    out["open_positions"] = len(pos)
+    out["positions"] = [{"symbol": p.get("symbol"), "type": p.get("instrument-type"), "qty": p.get("quantity"),
+                         "direction": p.get("quantity-direction")} for p in pos[:20]]
+    return out
+
+
+@app.route("/api/tasty/status")
+@require_api_key
+def tasty_status_route():
+    """Read-only: can the app sign in to the tastytrade sandbox and read the account? Sends no orders."""
+    out = {"read_only": True, "orders_sent": 0, "environment": "sandbox" if tasty_is_sandbox() else "BLOCKED (not the sandbox)",
+           "account": ("..." + TASTY_ACCOUNT[-4:]) if TASTY_ACCOUNT else None}
+    miss = tasty_missing()
+    if miss:
+        out.update({"ok": False, "missing_settings": miss})
+        return jsonify(out)
+    if not tasty_is_sandbox():
+        out.update({"ok": False, "error": "TASTY_BASE_URL must be https://api.cert.tastyworks.com for now. Nothing was contacted."})
+        return jsonify(out), 400
+    try:
+        out.update(tasty_snapshot())
+        out["ok"] = bool(out.get("account_found"))
+        if not out["ok"]:
+            out["error"] = "Signed in, but the account number in TASTY_ACCOUNT is not on this login."
+    except Exception as e:
+        out["ok"] = False
+        out["error"] = _tasty_scrub(e)
+    return jsonify(out)
 
 
 @app.route("/api/backtest/moves")
